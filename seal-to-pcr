@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# depends on: tpm2-tools, tpm_futurepcr
+check_deps() {
+    missing=""
+    for cmd in tpm2_getcap tpm2_unseal tpm2_createpolicy tpm2_createprimary tpm2_create tpm2_load tpm2_evictcontrol tpm_futurepcr; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing+="$cmd "
+        fi
+    done
+
+    if [[ -n "$missing" ]]; then
+        echo "Error: The following required commands are missing: $missing" >&2
+        echo "Error: Ensure the required packages tpm2-tools and tpm_futurepcr are installed" >&2
+        exit 1
+    fi
+}
+
+usage() {
+    echo "Usage: $0 <seal|reseal> -h|--handle <TPM handle> [-s|--secret <secret>]|[<stdin>]" >&2
+    exit 1
+}
+
+# temporary files - global scope to trap/shred on exit
+umask 077
+policy=$(mktemp)
+primary=$(mktemp)
+pub=$(mktemp)
+priv=$(mktemp)
+keyctx=$(mktemp)
+prediction=$(mktemp)
+trap 'shred -u "$policy" "$primary" "$pub" "$priv" "$keyctx" "$prediction"' EXIT
+
+main() {
+    if [[ $# -lt 2 || ( "$1" != "seal" && "$1" != "reseal" ) ]]; then
+        echo "Error: Wrong arguments." >&2
+        usage
+        exit 1
+    fi
+
+
+    local action="$1"
+    shift
+    local handle=""
+    local secret=""
+    local evict=1
+    local pcrs="4,7"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--handle)
+                handle="$2"
+                shift 2
+                ;;
+            -s|--secret)
+                secret="$2"
+                shift 2
+                ;;
+            *)
+                usage
+                ;;
+        esac
+    done
+
+    # prompt until valid handle
+    until [[ "${handle-}" =~ ^0x[0-9A-Fa-f]+$ ]]; do
+        read -p "Provide TPM handle (hex, e.g. 0x81000001): " handle
+    done
+
+    # resealing stored secret
+    if [[ "$action" == "reseal" ]]; then
+        if tpm2_getcap handles-persistent | grep -qi "$handle"; then
+            if ! secret=$(tpm2_unseal --object-context "$handle" --auth "pcr:sha256:${pcrs}" --tcti=device); then
+                echo "Error: Failed to unseal the secret from TPM handle ${handle}" >&2
+                exit 1
+            fi
+            echo "Unsealed secret from TPM handle ${handle}" >&2
+        else
+            echo "Error: TPM handle ${handle} does not exist." >&2
+            exit 1
+        fi
+    else
+        if ! tpm2_getcap handles-persistent | grep -qi "$handle"; then
+            evict=0
+        fi    
+        # sealing new secret
+        if [[ -z "$secret" ]]; then
+            echo "Reading secret from stdin..." >&2
+            secret=$(cat)
+        fi
+    fi
+
+    # predict future PCRs and create auth
+    tpm_futurepcr --allow-unexpected-bsa --pcr-list "$pcrs" --hash-alg sha256 --output "$prediction"
+
+    # evict old, (re)seal
+    if [[ $evict -eq 1 ]]; then
+        tpm2_evictcontrol --hierarchy o --object-context "$handle" || true
+    fi
+    tpm2_createpolicy --policy-pcr --pcr-list "sha256:${pcrs}" --pcr "$prediction" --policy "$policy"
+    tpm2_createprimary --hierarchy o --hash-algorithm sha256 --key-algorithm rsa --key-context "$primary"
+    echo -n "$secret" | tpm2_create \
+        --policy    "$policy" \
+        --sealing-input=- \
+        --hash-algorithm sha256 \
+        --parent-context "$primary" \
+        --public    "$pub" \
+        --private   "$priv" \
+        --attributes "fixedtpm|fixedparent|adminwithpolicy|noda"
+    tpm2_load --parent-context "$primary" \
+              --public         "$pub" \
+              --private        "$priv" \
+              --key-context    "$keyctx"
+    tpm2_evictcontrol --hierarchy o --object-context "$keyctx" "$handle"
+
+    cat <<EOF
+Secret sealed to TPM handle ${handle}.
+To unseal : tpm2_unseal --object-context ${handle} --auth pcr:sha256:${pcrs} --tcti=device
+To delete : tpm2_evictcontrol --hierarchy o --object-context ${handle}
+To read   : tpm2_getcap handles-persistent | grep -i ${handle}
+EOF
+}
+
+check_deps
+main "$@"
