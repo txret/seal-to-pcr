@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# check-oscrypto: warn if tpm_futurepcr is missing; if it is installed but fails, offer the
+# README fix for the oscrypto 1.3.0 libcrypto version bug (README.md, Troubleshooting).
+# Always exits 0 so make install continues. No -e: failing grep/read are expected outcomes.
+set -u
+
+command -v tpm_futurepcr >/dev/null || { echo "WARNING: tpm_futurepcr not installed, see README.md" >&2; exit 0; }
+out=$(tpm_futurepcr --help 2>&1) && exit 0
+file=$(grep -o '/[^"]*/oscrypto/_openssl/_libcrypto_ctypes.py' <<< "$out" | head -n 1)  # named in the traceback
+if [[ -n "$file" ]] && sed -n '43p;45p' "$file" | grep -qF '\\d\\.\\d'; then  # single-digit regex on 43 or 45
+    read -rp "oscrypto version bug in $file. Apply README fix (sudo sed)? [y/N] " answer
+    [[ "${answer,,}" == y* ]] && sudo sed -i.orig '43,45s/\\\\d\([^+]\)/\\\\d+\1/g' "$file" || echo "WARNING: not fixed, see README.md" >&2
+else
+    echo "WARNING: tpm_futurepcr fails (${out##*$'\n'}). Possibly a version comparison bug in an unknown oscrypto version: examine it yourself." >&2
+fi
